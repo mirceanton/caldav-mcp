@@ -38,9 +38,9 @@ export function createServer(
 	registerUpdateEvent(accounts, server, access);
 	registerCreateTodo(accounts, server);
 	registerListTodos(accounts, server);
-	registerUpdateTodo(accounts, server);
-	registerCompleteTodo(accounts, server);
-	registerDeleteTodo(accounts, server);
+	registerUpdateTodo(accounts, server, access);
+	registerCompleteTodo(accounts, server, access);
+	registerDeleteTodo(accounts, server, access);
 	registerListCalendars(accounts, server);
 
 	return server;

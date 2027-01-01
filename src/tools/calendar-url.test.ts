@@ -9,6 +9,7 @@ import { registerDeleteEvent } from "./delete-event.js";
 import { registerDeleteTodo } from "./delete-todo.js";
 import { registerListEvents } from "./list-events.js";
 import { registerListTodos } from "./list-todos.js";
+import { storedTodo } from "./todo-resource.test-support.js";
 import { registerUpdateEvent } from "./update-event.js";
 import { registerUpdateTodo } from "./update-todo.js";
 
@@ -20,6 +21,8 @@ import { registerUpdateTodo } from "./update-todo.js";
 const baseUrl = "https://cloud.example.com/remote.php/dav";
 const calendarPath = "/remote.php/dav/calendars/user/personal/";
 const absoluteUrl = `https://cloud.example.com${calendarPath}`;
+
+const RANDOM_UID = /[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/gu;
 
 type Register = (client: CalDAVClient, server: McpServer) => void;
 type Handler = (args: Record<string, unknown>) => Promise<unknown>;
@@ -43,7 +46,6 @@ function mockClient() {
 	return {
 		baseUrl,
 		createEvent: vi.fn().mockResolvedValue({ uid: "u1" }),
-		createTodo: vi.fn().mockResolvedValue({ uid: "u1" }),
 		deleteEvent: vi.fn().mockResolvedValue(undefined),
 		deleteTodo: vi.fn().mockResolvedValue(undefined),
 		getETag: vi.fn().mockResolvedValue('"etag"'),
@@ -54,9 +56,11 @@ function mockClient() {
 				{ end: new Date(end), start: new Date(start), summary: "s", uid: "u1" },
 			]),
 		getTodos: vi.fn().mockResolvedValue([]),
-		getTodosByHref: vi.fn().mockResolvedValue([{ summary: "s", uid: "u1" }]),
+		getTodosByHref: vi
+			.fn()
+			.mockResolvedValue([storedTodo("u1", [], `${calendarPath}u1.ics`)]),
+		mkIcsPut: vi.fn().mockResolvedValue({ status: 204 }),
 		updateEvent: vi.fn().mockResolvedValue({ uid: "u1" }),
-		updateTodo: vi.fn().mockResolvedValue({ uid: "u1" }),
 	};
 }
 
@@ -66,6 +70,8 @@ async function callsFor(
 	calendarUrl: string
 ) {
 	const client = mockClient();
+	// Taken now: the account wraps the client's mkIcsPut.
+	const { baseUrl: _, ...methods } = client;
 	let handler: Handler | undefined;
 	const server = {
 		registerTool: (_name: string, _config: unknown, h: Handler) => {
@@ -81,11 +87,14 @@ async function callsFor(
 	}
 	await handler({ ...args, calendarUrl });
 
-	const { baseUrl: _, ...methods } = client;
 	return Object.fromEntries(
 		Object.entries(methods)
 			.filter(([, fn]) => fn.mock.calls.length > 0)
-			.map(([name, fn]) => [name, fn.mock.calls])
+			// create_todo makes up a uid, a new one on every call.
+			.map(([name, fn]) => [
+				name,
+				JSON.parse(JSON.stringify(fn.mock.calls).replaceAll(RANDOM_UID, "uid")),
+			])
 	);
 }
 

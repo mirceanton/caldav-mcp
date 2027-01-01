@@ -1,21 +1,33 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import type { AccessLevel } from "../access.js";
+import { refuseAttendees } from "../access.js";
 import type { Accounts } from "../accounts.js";
 import { calendarUrlSchema } from "./calendar-url-schema.js";
 import { todosByUid } from "./find-by-uid.js";
-import { isoDateTime } from "./iso-datetime.js";
-import { updatedAlarms } from "./reminder.js";
-import { seriesTodo } from "./series-todo.js";
+import { isoDateTime, nullableTaskDate } from "./iso-datetime.js";
+import type { RecurrenceRuleInput } from "./recurrence-rule.js";
+import { recurrenceRuleSchema } from "./recurrence-rule.js";
+import {
+	addReminder,
+	applyTodoChange,
+	hasTodoAttendees,
+	parseTodoDoc,
+	putTodo,
+	setStatus,
+	touch,
+} from "./todo-ics.js";
 import type { TodoStatus } from "./todo-status.js";
 import { todoStatusSchema } from "./todo-status.js";
 
 interface UpdateTodoInput {
 	calendarUrl: string;
 	description?: string | undefined;
-	due?: string | undefined;
+	due?: string | null | undefined;
 	location?: string | undefined;
+	recurrenceRule?: RecurrenceRuleInput | null | undefined;
 	reminderAt?: string | null | undefined;
-	start?: string | undefined;
+	start?: string | null | undefined;
 	status?: TodoStatus | undefined;
 	summary?: string | undefined;
 	uid: string;
@@ -35,17 +47,23 @@ export const updateTodoDefinition = {
 		readOnlyHint: false,
 	},
 	description:
-		"Changes an existing task (VTODO); only the fields provided change. Use it to rename or reschedule a task, set or remove its reminder, or reopen it; to mark a task done use complete_todo, and to remove it use delete_todo. Returns the task's `uid`. `reminderAt` replaces the task's reminders with one at that time, `null` removes all of them, and omitting it keeps them.",
+		"Changes an existing task (VTODO); only the fields provided change. Use it to rename or reschedule a task, set, change or end its repetition, set or remove its reminder, or reopen it; to mark a task done use complete_todo, and to remove it use delete_todo. Returns the task's `uid`. `reminderAt` replaces the task's reminders with one at that time, `null` removes all of them, and omitting it keeps them. On a repeating task (`recurring: true` in list_todos) a change applies to the whole series.",
 	inputSchema: {
 		calendarUrl: calendarUrlSchema,
 		description: z.string().optional(),
-		due: isoDateTime("New due datetime").optional(),
+		due: nullableTaskDate("New due date; null removes it"),
 		location: z.string().optional(),
+		recurrenceRule: recurrenceRuleSchema
+			.nullable()
+			.optional()
+			.describe(
+				"Makes the task repeat from its due (or start) date on. `freq` is required. Replaces the stored rule; null ends the repetition."
+			),
 		reminderAt: reminderAtSchema
 			.nullable()
 			.optional()
 			.describe(reminderAtSchema.description ?? ""),
-		start: isoDateTime("New start datetime").optional(),
+		start: nullableTaskDate("New start date; null removes it"),
 		status: todoStatusSchema.optional(),
 		summary: z.string().optional(),
 		uid: z
@@ -56,7 +74,11 @@ export const updateTodoDefinition = {
 	returns: "The unique ID of the updated todo",
 } as const;
 
-export function registerUpdateTodo(accounts: Accounts, server: McpServer) {
+export function registerUpdateTodo(
+	accounts: Accounts,
+	server: McpServer,
+	access: AccessLevel = "everything"
+) {
 	server.registerTool(
 		updateTodoDefinition.name,
 		{
@@ -79,45 +101,41 @@ export function registerUpdateTodo(accounts: Accounts, server: McpServer) {
 				args.calendarUrl
 			);
 
-			const existing = seriesTodo(await todosByUid(client, calendarUrl, uid));
-			if (!existing) {
+			const [todo] = await todosByUid(client, calendarUrl, uid);
+			if (!todo?.ics) {
 				throw new Error(`Todo not found: ${uid}`);
 			}
-
-			// RFC 5545: a COMPLETED VTODO carries a COMPLETED timestamp. Keep status
-			// and that timestamp consistent so updating status here can't leave the
-			// task in the RFC-incomplete state complete_todo guards against. An
-			// existing completion time is preserved (completion happened once);
-			// transitioning away drops it. `completed` is pulled out of `existing`
-			// so the cleared case omits the property entirely rather than setting it
-			// undefined (which exactOptionalPropertyTypes forbids).
-			const { completed: priorCompleted, ...base } = existing;
-			let completed: Date | undefined;
-			if (status === undefined) {
-				completed = priorCompleted;
-			} else if (status === "COMPLETED") {
-				completed = priorCompleted ?? new Date();
+			const doc = parseTodoDoc(todo.ics, uid);
+			refuseAttendees(access, hasTodoAttendees(doc), "the task has attendees");
+			const { master } = doc;
+			if (status === "COMPLETED" && master.hasProperty("rrule")) {
+				throw new Error(
+					"Use complete_todo to complete a repeating task: it moves on to its next date. To end the series, pass recurrenceRule null first. Nothing was changed."
+				);
 			}
-
-			const alarms = updatedAlarms(base.alarms, reminderAt, {
-				after: summary ?? base.summary,
-				before: base.summary,
+			applyTodoChange(master, {
+				description,
+				due,
+				location,
+				recurrenceRule: args.recurrenceRule,
+				start,
+				summary,
 			});
-
-			const updated = await client.updateTodo(calendarUrl, {
-				...base,
-				...(summary !== undefined && { summary }),
-				...(due !== undefined && { due: new Date(due) }),
-				...(start !== undefined && { start: new Date(start) }),
-				...(description !== undefined && { description }),
-				...(location !== undefined && { location }),
-				...(status !== undefined && { status }),
-				...(completed !== undefined && { completed }),
-				...(alarms !== undefined && { alarms }),
-			});
+			if (status !== undefined) {
+				setStatus(master, status);
+			}
+			if (reminderAt !== undefined) {
+				addReminder(
+					master,
+					reminderAt,
+					String(master.getFirstPropertyValue("summary") ?? "Reminder")
+				);
+			}
+			touch(master);
+			await putTodo(client, todo.href, doc.root.toString(), todo.etag);
 
 			return {
-				content: [{ text: updated.uid, type: "text" as const }],
+				content: [{ text: uid, type: "text" as const }],
 			};
 		}
 	);

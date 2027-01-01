@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import ICAL from "ical.js";
+import type { Todo } from "ts-caldav";
 import { CalDAVClient } from "ts-caldav";
 import { vi } from "vitest";
 import type { Accounts } from "../accounts.js";
@@ -60,8 +61,8 @@ type Handler = (args: { calendarUrl: string; uid: string }) => Promise<unknown>;
 
 /**
  * Runs a todo tool through ts-caldav's own reader and writer, with only the
- * HTTP calls stubbed, and returns the VTODOs of the one resource it writes by
- * RECURRENCE-ID ("master" for the one without).
+ * HTTP calls stubbed, and returns the VTODOs it writes to the stored resource
+ * by RECURRENCE-ID ("master" for the one without).
  */
 export async function writtenTodos<Args extends object>(
 	register: (accounts: Accounts, server: McpServer) => void,
@@ -89,13 +90,19 @@ export async function writtenTodos<Args extends object>(
 	}
 	await handler({ calendarUrl: "/f/tasks/", uid: "todo-1", ...args });
 
-	const [written, ...more] = put.mock.calls.map((call) => call[1]);
+	const [written, ...more] = put.mock.calls
+		.filter(([href]) => String(href).endsWith("/f/tasks/todo-1.ics"))
+		.map((call) => call[1]);
 	if (written === undefined || more.length > 0) {
 		throw new Error(`expected one write, got ${put.mock.calls.length}`);
 	}
-	const vcalendar = new ICAL.Component(ICAL.parse(written));
+	return vtodosOf(written);
+}
+
+/** The VTODOs of a resource by RECURRENCE-ID ("master" without one). */
+function vtodosOf(ics: string): Record<string, ICAL.Component> {
 	return Object.fromEntries(
-		vcalendar
+		new ICAL.Component(ICAL.parse(ics))
 			.getAllSubcomponents("vtodo")
 			.map((vtodo) => [
 				vtodo.getFirstPropertyValue("recurrence-id")?.toString() ?? "master",
@@ -103,6 +110,93 @@ export async function writtenTodos<Args extends object>(
 			])
 	);
 }
+
+/** A task as ts-caldav returns it, stored with `lines` besides its basics. */
+export function storedTodo(
+	uid: string,
+	lines: string[] = [],
+	href = `/f/tasks/${uid}.ics`
+): Todo {
+	const has = (name: string) => lines.some((line) => line.startsWith(name));
+	return {
+		etag: '"abc123"',
+		href,
+		ics: resource([
+			"BEGIN:VTODO",
+			`UID:${uid}`,
+			"DTSTAMP:20261201T090000Z",
+			...(has("SUMMARY") ? [] : ["SUMMARY:Original"]),
+			...(has("STATUS") ? [] : ["STATUS:NEEDS-ACTION"]),
+			...lines,
+			"END:VTODO",
+		]),
+		summary: "Original",
+		uid,
+	};
+}
+
+interface Written {
+	headers: Record<string, string>;
+	href: string;
+	ics: string;
+	vtodo: ICAL.Component;
+}
+
+type ToolResult = Promise<{ content: { text: string; type: string }[] }>;
+
+/**
+ * A todo tool on a client that holds `stored` at each task's uid-derived href,
+ * or finds them only by listing the calendar (`listed`).
+ */
+export function todoTool(
+	register: (accounts: Accounts, server: McpServer) => void,
+	stored: Todo[] = [],
+	listed: Todo[] = []
+) {
+	// Kept apart: the account wraps the client's own mkIcsPut.
+	const put = vi.fn().mockResolvedValue({ data: "", headers: {}, status: 204 });
+	const client = {
+		getTodos: vi.fn().mockResolvedValue(listed),
+		getTodosByHref: vi.fn().mockResolvedValue(stored),
+		mkIcsPut: put,
+	};
+	let registered: ((args: object) => ToolResult) | undefined;
+	const server = new McpServer({ name: "test-server", version: "0.1.0" });
+	server.registerTool = vi.fn(
+		(_name: string, _config: unknown, h: typeof registered) => {
+			registered = h;
+		}
+	) as unknown as typeof server.registerTool;
+	register(singleAccount(client as unknown as CalDAVClient), server);
+	return {
+		client,
+		handler: async (args: object): ToolResult => {
+			if (!registered) {
+				throw new Error("handler not registered");
+			}
+			return await registered({ calendarUrl: "/f/tasks/", ...args });
+		},
+		put,
+		/** Every write, in order, with the first VTODO of each. */
+		written: (): Written[] =>
+			put.mock.calls.map(([href, ics, headers]) => ({
+				headers,
+				href,
+				ics,
+				vtodo: new ICAL.Component(ICAL.parse(ics)).getFirstSubcomponent(
+					"vtodo"
+				) as ICAL.Component,
+			})),
+	};
+}
+
+/** The stored lines of a VTODO's reminders. */
+export const alarmsOf = (vtodo: ICAL.Component | undefined) =>
+	(vtodo?.getAllSubcomponents("valarm") ?? []).map((alarm) => ({
+		action: text(alarm, "action"),
+		description: text(alarm, "description"),
+		trigger: alarm.getFirstProperty("trigger")?.toICALString(),
+	}));
 
 export const text = (vtodo: ICAL.Component | undefined, name: string) =>
 	vtodo?.getFirstPropertyValue(name)?.toString();

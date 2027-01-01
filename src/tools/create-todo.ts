@@ -1,9 +1,20 @@
+import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { Accounts } from "../accounts.js";
+import { hrefFor } from "./caldav-href.js";
 import { calendarUrlSchema } from "./calendar-url-schema.js";
-import { isoDateTime } from "./iso-datetime.js";
-import { reminderAlarm } from "./reminder.js";
+import { isoDateTime, taskDate } from "./iso-datetime.js";
+import type { RecurrenceRuleInput } from "./recurrence-rule.js";
+import { createRecurrenceRuleSchema } from "./recurrence-rule.js";
+import {
+	addReminder,
+	applyTodoChange,
+	newTodoDoc,
+	putTodo,
+	setStatus,
+	touch,
+} from "./todo-ics.js";
 import type { TodoStatus } from "./todo-status.js";
 import { todoStatusSchema } from "./todo-status.js";
 
@@ -12,6 +23,7 @@ interface CreateTodoInput {
 	description?: string | undefined;
 	due?: string | undefined;
 	location?: string | undefined;
+	recurrenceRule?: RecurrenceRuleInput | undefined;
 	reminderAt?: string | undefined;
 	start?: string | undefined;
 	status?: TodoStatus | undefined;
@@ -30,12 +42,17 @@ export const createTodoDefinition = {
 	inputSchema: {
 		calendarUrl: calendarUrlSchema,
 		description: z.string().optional(),
-		due: isoDateTime("Due datetime").optional(),
+		due: taskDate("When it is due").optional(),
 		location: z.string().optional(),
+		recurrenceRule: createRecurrenceRuleSchema
+			.optional()
+			.describe(
+				"Makes the task repeat from its due (or start) date on. `freq` is required."
+			),
 		reminderAt: isoDateTime(
 			"When the user's devices should notify about the task: a clock time, not an offset from the due date. For \"an hour before it's due\", pass the due time minus one hour"
 		).optional(),
-		start: isoDateTime("Start datetime").optional(),
+		start: taskDate("When work should begin").optional(),
 		status: todoStatusSchema
 			.optional()
 			.describe("Defaults to NEEDS-ACTION when omitted"),
@@ -59,20 +76,25 @@ export function registerCreateTodo(accounts: Accounts, server: McpServer) {
 			const { calendarUrl, client } = await accounts.forCalendar(
 				args.calendarUrl
 			);
-			const todo = await client.createTodo(calendarUrl, {
+			const uid = randomUUID();
+			const doc = newTodoDoc(uid);
+			applyTodoChange(doc.master, {
+				description,
+				due,
+				location,
+				recurrenceRule: args.recurrenceRule,
+				start,
 				summary,
-				...(due !== undefined && { due: new Date(due) }),
-				...(start !== undefined && { start: new Date(start) }),
-				...(description !== undefined && { description }),
-				...(location !== undefined && { location }),
-				...(status !== undefined && { status }),
-				...(reminderAt !== undefined && {
-					alarms: [reminderAlarm(reminderAt, summary)],
-				}),
 			});
+			setStatus(doc.master, status ?? "NEEDS-ACTION");
+			if (reminderAt !== undefined) {
+				addReminder(doc.master, reminderAt, summary);
+			}
+			touch(doc.master);
+			await putTodo(client, hrefFor(calendarUrl, uid), doc.root.toString());
 
 			return {
-				content: [{ text: todo.uid, type: "text" as const }],
+				content: [{ text: uid, type: "text" as const }],
 			};
 		}
 	);

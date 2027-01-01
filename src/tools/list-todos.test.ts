@@ -7,6 +7,12 @@ import {
 	listTodosDefinition,
 	registerListTodos,
 } from "./list-todos.js";
+import {
+	override,
+	resource,
+	seriesMaster,
+	storedTodo,
+} from "./todo-resource.test-support.js";
 
 function todo(partial: Partial<Todo> & { uid: string; summary: string }): Todo {
 	return {
@@ -430,5 +436,58 @@ describe("registerListTodos names each task's calendar", () => {
 		const list = handler(singleAccount(only as unknown as CalDAVClient));
 
 		await expect(list({})).rejects.toThrow("403 Forbidden");
+	});
+});
+
+describe("list_todos on stored dates and repeats", () => {
+	it("shows a whole-day due as a plain date", async () => {
+		const { handler } = setup([storedTodo("t", ["DUE;VALUE=DATE:20270104"])]);
+
+		const { todos } = parse(await handler({ calendarUrl: "/f/tasks/" }));
+
+		expect(todos).toMatchObject([{ due: "2027-01-04", uid: "t" }]);
+		expect(todos[0]).not.toHaveProperty("recurring");
+	});
+
+	it("shows a series at its first date that is not done or skipped", async () => {
+		const done = override.map((line) =>
+			line
+				.replaceAll("20261210T090000Z", "20261203T090000Z")
+				.replace("NEEDS-ACTION", "COMPLETED")
+		);
+		const master = [
+			...seriesMaster.slice(0, -1),
+			"EXDATE:20261210T090000Z",
+			"END:VTODO",
+		];
+		const stored = {
+			...storedTodo("todo-1"),
+			ics: resource(master, done),
+		};
+		const { handler } = setup([stored]);
+
+		const { todos, total } = parse(await handler({ calendarUrl: "/f/tasks/" }));
+
+		expect(total).toBe(1);
+		expect(todos).toMatchObject([
+			{
+				recurring: true,
+				repeatRule: "FREQ=WEEKLY",
+				start: "2026-12-17T09:00:00.000Z",
+			},
+		]);
+	});
+
+	it("shows a changed occurrence under its own title", async () => {
+		const first = override.map((line) =>
+			line.replace("20261210T090000Z", "20261203T090000Z")
+		);
+		const { handler } = setup([
+			{ ...storedTodo("todo-1"), ics: resource(seriesMaster, first) },
+		]);
+
+		const { todos } = parse(await handler({ calendarUrl: "/f/tasks/" }));
+
+		expect(todos).toMatchObject([{ summary: "Water plants (this week)" }]);
 	});
 });

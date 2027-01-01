@@ -69,7 +69,7 @@ describe("createServer", () => {
 
 		// [readOnly, destructive, idempotent, openWorld]
 		expect(hints).toEqual({
-			complete_todo: [false, false, true, false],
+			complete_todo: [false, false, false, false],
 			create_event: [false, false, false, true],
 			create_todo: [false, false, false, false],
 			delete_event: [false, true, true, true],
@@ -134,7 +134,9 @@ describe("createServer", () => {
 		);
 
 		for (const field of fields) {
-			expect(field).toMatchObject({ type: "string" });
+			// A field that null clears is a union with null.
+			const [type] = (field.anyOf as unknown[] | undefined) ?? [field];
+			expect(type).toMatchObject({ type: "string" });
 			expect(field.description).toContain(
 				"ISO 8601 with an offset, e.g. 2026-05-01T09:00:00+02:00"
 			);

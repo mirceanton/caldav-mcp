@@ -1,9 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { CalDAVError } from "ts-caldav";
 import { z } from "zod";
+import type { AccessLevel } from "../access.js";
+import { refuseAttendees } from "../access.js";
 import type { Accounts } from "../accounts.js";
 import { calendarUrlSchema } from "./calendar-url-schema.js";
-import { todoRefByUid } from "./find-by-uid.js";
+import { todoRefByUid, todosByUid } from "./find-by-uid.js";
+import { hasTodoAttendees, parseTodoDoc } from "./todo-ics.js";
 
 interface DeleteTodoInput {
 	calendarUrl: string;
@@ -29,7 +32,11 @@ export const deleteTodoDefinition = {
 	returns: "Confirmation message when the todo is successfully deleted",
 } as const;
 
-export function registerDeleteTodo(accounts: Accounts, server: McpServer) {
+export function registerDeleteTodo(
+	accounts: Accounts,
+	server: McpServer,
+	access: AccessLevel = "everything"
+) {
 	server.registerTool(
 		deleteTodoDefinition.name,
 		{
@@ -54,6 +61,15 @@ export function registerDeleteTodo(accounts: Accounts, server: McpServer) {
 					throw new Error(`Todo not found: ${uid}`, { cause: error });
 				}
 				throw error;
+			}
+			if (access === "no-send") {
+				const [todo] = await todosByUid(client, calendarUrl, uid);
+				refuseAttendees(
+					access,
+					todo?.ics !== undefined &&
+						hasTodoAttendees(parseTodoDoc(todo.ics, uid)),
+					"the task has attendees"
+				);
 			}
 			await client.deleteTodo(calendarUrl, { href: ref.href, uid }, ref.etag);
 

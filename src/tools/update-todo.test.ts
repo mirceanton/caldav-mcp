@@ -1,380 +1,251 @@
-import { McpServer } from "@modelcontextprotocol/server";
-import type { CalDAVClient, Todo } from "ts-caldav";
-import { describe, expect, it, vi } from "vitest";
-import { singleAccount } from "../accounts.js";
+import { describe, expect, it } from "vitest";
 import {
+	alarmsOf,
 	override,
 	resource,
 	seriesMaster,
+	storedTodo,
 	text,
+	todoTool,
 	writtenTodos,
 } from "./todo-resource.test-support.js";
 import { registerUpdateTodo } from "./update-todo.js";
 
-type ToolHandler = (params: {
-	uid: string;
-	calendarUrl: string;
-	summary?: string;
-	due?: string;
-	start?: string;
-	description?: string;
-	location?: string;
-	reminderAt?: string | null;
-	status?: "NEEDS-ACTION" | "COMPLETED" | "IN-PROCESS" | "CANCELLED";
-}) => Promise<{ content: { type: string; text: string }[] }>;
+/** Updates a task stored with `lines` and returns its one write. */
+async function updated(lines: string[], args: object) {
+	const tool = todoTool(registerUpdateTodo, [storedTodo("todo-123", lines)]);
+	const result = await tool.handler({ uid: "todo-123", ...args });
+	const [write, ...more] = tool.written();
+	if (!write || more.length > 0) {
+		throw new Error("expected one write");
+	}
+	return { client: tool.client, result, ...write };
+}
 
-const existingTodo: Todo = {
-	etag: '"abc123"',
-	href: "/f/tasks/todo-123.ics",
-	status: "NEEDS-ACTION",
-	summary: "Original",
-	uid: "todo-123",
-};
-
-function makeServer() {
-	let toolHandler: ToolHandler | null = null;
-	const server = new McpServer({ name: "test-server", version: "0.1.0" });
-	const originalRegisterTool = server.registerTool.bind(server);
-	server.registerTool = vi.fn(
-		(name: string, config: unknown, handler: ToolHandler) => {
-			if (name === "update_todo") {
-				toolHandler = handler;
-			}
-			return originalRegisterTool(name, config, handler);
-		}
-	) as typeof server.registerTool;
-	return { getHandler: () => toolHandler, server };
+/** The error an update is refused with, and how much it wrote. */
+async function refusal(lines: string[], args: object) {
+	const tool = todoTool(registerUpdateTodo, [storedTodo("todo-123", lines)]);
+	const error = await tool
+		.handler({ uid: "todo-123", ...args })
+		.then(() => "no error", String);
+	return { error, writes: tool.written().length };
 }
 
 describe("registerUpdateTodo", () => {
 	it("updates only the provided fields and returns the uid", async () => {
-		const mockClient = {
-			getTodosByHref: vi.fn().mockResolvedValue([existingTodo]),
-			updateTodo: vi.fn().mockResolvedValue({
-				etag: '"new"',
-				href: existingTodo.href,
-				newCtag: "",
-				uid: "todo-123",
-			}),
-		};
-		const { server, getHandler } = makeServer();
-		registerUpdateTodo(
-			singleAccount(mockClient as unknown as CalDAVClient),
-			server
+		const { client, headers, result, vtodo } = await updated(
+			["DESCRIPTION:keep me"],
+			{ due: "2026-08-01T12:00:00.000Z", summary: "Updated" }
 		);
-		const handler = getHandler();
-		if (!handler) {
-			throw new Error("handler not registered");
-		}
 
-		const dueIso = "2026-08-01T12:00:00.000Z";
-		const result = await handler({
-			calendarUrl: "/f/tasks/",
-			due: dueIso,
-			summary: "Updated",
-			uid: "todo-123",
-		});
-
-		expect(result.content[0].text).toBe("todo-123");
-		expect(mockClient.getTodosByHref).toHaveBeenCalledWith("/f/tasks/", [
+		expect(result.content[0]?.text).toBe("todo-123");
+		expect(client.getTodosByHref).toHaveBeenCalledWith("/f/tasks/", [
 			"/f/tasks/todo-123.ics",
 		]);
-		const passed = mockClient.updateTodo.mock.calls[0]?.[1];
-		expect(passed).toMatchObject({
-			etag: '"abc123"',
-			status: "NEEDS-ACTION",
-			summary: "Updated",
-			uid: "todo-123",
-		});
-		expect(passed.due).toBeInstanceOf(Date);
-		expect(passed.due.toISOString()).toBe(dueIso);
+		expect(headers).toEqual({ "If-Match": '"abc123"' });
+		expect(text(vtodo, "summary")).toBe("Updated");
+		expect(text(vtodo, "status")).toBe("NEEDS-ACTION");
+		expect(text(vtodo, "description")).toBe("keep me");
+		expect(text(vtodo, "due")).toBe("2026-08-01T12:00:00Z");
 	});
 
 	it("throws when the todo is not found", async () => {
-		const mockClient = {
-			getTodos: vi.fn().mockResolvedValue([]),
-			getTodosByHref: vi.fn().mockResolvedValue([]),
-			updateTodo: vi.fn(),
-		};
-		const { server, getHandler } = makeServer();
-		registerUpdateTodo(
-			singleAccount(mockClient as unknown as CalDAVClient),
-			server
-		);
-		const handler = getHandler();
-		if (!handler) {
-			throw new Error("handler not registered");
-		}
+		const tool = todoTool(registerUpdateTodo);
 
-		await expect(
-			handler({ calendarUrl: "/f/tasks/", uid: "missing" })
-		).rejects.toThrow("Todo not found: missing");
-		expect(mockClient.updateTodo).not.toHaveBeenCalled();
+		await expect(tool.handler({ uid: "missing" })).rejects.toThrow(
+			"Todo not found: missing"
+		);
+		expect(tool.written()).toEqual([]);
 	});
 
 	it("preserves the existing todo intact when no mutating fields are given", async () => {
-		const existing: Todo = {
-			...existingTodo,
-			description: "keep me",
-			due: new Date("2026-09-01T00:00:00.000Z"),
-		};
-		const mockClient = {
-			getTodosByHref: vi.fn().mockResolvedValue([existing]),
-			updateTodo: vi.fn().mockResolvedValue({
-				etag: '"new"',
-				href: existing.href,
-				newCtag: "",
-				uid: "todo-123",
-			}),
-		};
-		const { server, getHandler } = makeServer();
-		registerUpdateTodo(
-			singleAccount(mockClient as unknown as CalDAVClient),
-			server
-		);
-		const handler = getHandler();
-		if (!handler) {
-			throw new Error("handler not registered");
+		const lines = [
+			"DESCRIPTION:keep me",
+			"DUE;VALUE=DATE:20260901",
+			"X-APPLE-SORT-ORDER:12",
+			"CATEGORIES:home,garden",
+		];
+		const { ics } = await updated(lines, {});
+
+		for (const line of ["SUMMARY:Original", "STATUS:NEEDS-ACTION", ...lines]) {
+			expect(ics).toContain(line);
 		}
-
-		const result = await handler({ calendarUrl: "/f/tasks/", uid: "todo-123" });
-
-		expect(result.content[0].text).toBe("todo-123");
-		const passed = mockClient.updateTodo.mock.calls[0]?.[1];
-		expect(passed).toMatchObject({
-			description: "keep me",
-			etag: '"abc123"',
-			status: "NEEDS-ACTION",
-			summary: "Original",
-			uid: "todo-123",
-		});
-		expect(passed.due).toBe(existing.due);
 	});
 
 	it("stamps a completed timestamp when status transitions to COMPLETED", async () => {
-		const mockClient = {
-			getTodosByHref: vi.fn().mockResolvedValue([existingTodo]),
-			updateTodo: vi.fn().mockResolvedValue({
-				etag: '"new"',
-				href: existingTodo.href,
-				newCtag: "",
-				uid: "todo-123",
-			}),
-		};
-		const { server, getHandler } = makeServer();
-		registerUpdateTodo(
-			singleAccount(mockClient as unknown as CalDAVClient),
-			server
-		);
-		const handler = getHandler();
-		if (!handler) {
-			throw new Error("handler not registered");
-		}
+		const { vtodo } = await updated([], { status: "COMPLETED" });
 
-		await handler({
-			calendarUrl: "/f/tasks/",
-			status: "COMPLETED",
-			uid: "todo-123",
-		});
-
-		const passed = mockClient.updateTodo.mock.calls[0]?.[1];
-		expect(passed.status).toBe("COMPLETED");
-		expect(passed.completed).toBeInstanceOf(Date);
+		expect(text(vtodo, "status")).toBe("COMPLETED");
+		expect(vtodo.hasProperty("completed")).toBe(true);
 	});
 
 	it("preserves the original completion time when an already-done task is re-completed", async () => {
-		const completedAt = new Date("2026-01-02T03:04:05.000Z");
-		const existing: Todo = {
-			...existingTodo,
-			completed: completedAt,
-			status: "COMPLETED",
-		};
-		const mockClient = {
-			getTodosByHref: vi.fn().mockResolvedValue([existing]),
-			updateTodo: vi.fn().mockResolvedValue({
-				etag: '"new"',
-				href: existing.href,
-				newCtag: "",
-				uid: "todo-123",
-			}),
-		};
-		const { server, getHandler } = makeServer();
-		registerUpdateTodo(
-			singleAccount(mockClient as unknown as CalDAVClient),
-			server
+		const { vtodo } = await updated(
+			["STATUS:COMPLETED", "COMPLETED:20260102T030405Z"],
+			{ status: "COMPLETED", summary: "Edited after completion" }
 		);
-		const handler = getHandler();
-		if (!handler) {
-			throw new Error("handler not registered");
-		}
 
-		await handler({
-			calendarUrl: "/f/tasks/",
-			status: "COMPLETED",
-			summary: "Edited after completion",
-			uid: "todo-123",
-		});
-
-		const passed = mockClient.updateTodo.mock.calls[0]?.[1];
-		expect(passed.completed).toBe(completedAt);
+		expect(text(vtodo, "completed")).toBe("2026-01-02T03:04:05Z");
 	});
 
 	it("clears the completed timestamp when status transitions away from COMPLETED", async () => {
-		const existing: Todo = {
-			...existingTodo,
-			completed: new Date("2026-01-02T03:04:05.000Z"),
-			status: "COMPLETED",
-		};
-		const mockClient = {
-			getTodosByHref: vi.fn().mockResolvedValue([existing]),
-			updateTodo: vi.fn().mockResolvedValue({
-				etag: '"new"',
-				href: existing.href,
-				newCtag: "",
-				uid: "todo-123",
-			}),
-		};
-		const { server, getHandler } = makeServer();
-		registerUpdateTodo(
-			singleAccount(mockClient as unknown as CalDAVClient),
-			server
+		const { vtodo } = await updated(
+			["STATUS:COMPLETED", "COMPLETED:20260102T030405Z"],
+			{ status: "NEEDS-ACTION" }
 		);
-		const handler = getHandler();
-		if (!handler) {
-			throw new Error("handler not registered");
-		}
 
-		await handler({
-			calendarUrl: "/f/tasks/",
-			status: "NEEDS-ACTION",
-			uid: "todo-123",
-		});
+		expect(text(vtodo, "status")).toBe("NEEDS-ACTION");
+		expect(vtodo.hasProperty("completed")).toBe(false);
+	});
 
-		const passed = mockClient.updateTodo.mock.calls[0]?.[1];
-		expect(passed.status).toBe("NEEDS-ACTION");
-		expect(passed.completed).toBeUndefined();
+	it("refuses a task with attendees at no-send", async () => {
+		const tool = todoTool(
+			(accounts, server) => registerUpdateTodo(accounts, server, "no-send"),
+			[storedTodo("todo-123", ["ATTENDEE:mailto:guest@example.com"])]
+		);
+
+		await expect(
+			tool.handler({ summary: "x", uid: "todo-123" })
+		).rejects.toThrow("the task has attendees");
+		expect(tool.written()).toEqual([]);
 	});
 
 	describe("reminderAt", () => {
-		const withAlarm: Todo = {
-			...existingTodo,
-			alarms: [
-				{
-					action: "DISPLAY",
-					description: "Original",
-					trigger: "2026-11-27T08:00:00Z",
-				},
-			],
-		};
-
-		function setupWith(existing: Todo) {
-			const mockClient = {
-				getTodosByHref: vi.fn().mockResolvedValue([existing]),
-				updateTodo: vi.fn().mockResolvedValue({ uid: "todo-123" }),
-			};
-			const { server, getHandler } = makeServer();
-			registerUpdateTodo(
-				singleAccount(mockClient as unknown as CalDAVClient),
-				server
-			);
-			const handler = getHandler();
-			if (!handler) {
-				throw new Error("handler not registered");
-			}
-			return { handler, mockClient };
-		}
+		const alarm = (description: string) => [
+			"BEGIN:VALARM",
+			"ACTION:DISPLAY",
+			`DESCRIPTION:${description}`,
+			"TRIGGER;VALUE=DATE-TIME:20261127T080000Z",
+			"END:VALARM",
+		];
 
 		it("replaces existing alarms with one at the new time", async () => {
-			const { handler, mockClient } = setupWith(withAlarm);
-
-			await handler({
-				calendarUrl: "/f/tasks/",
+			const { vtodo } = await updated(alarm("Original"), {
 				reminderAt: "2026-11-27T10:00:00+01:00",
 				summary: "Renamed",
-				uid: "todo-123",
 			});
 
-			const passed = mockClient.updateTodo.mock.calls[0]?.[1];
-			expect(passed.alarms).toHaveLength(1);
-			expect(passed.alarms[0].description).toBe("Renamed");
-			expect(typeof passed.alarms[0].trigger).not.toBe("string");
-			expect(String(passed.alarms[0].trigger)).toBe("2026-11-27T09:00:00Z");
+			expect(alarmsOf(vtodo)).toEqual([
+				{
+					action: "DISPLAY",
+					description: "Renamed",
+					trigger: "TRIGGER;VALUE=DATE-TIME:20261127T090000Z",
+				},
+			]);
 		});
 
 		it("removes all alarms for null and keeps the task", async () => {
-			const { handler, mockClient } = setupWith(withAlarm);
+			const { vtodo } = await updated(alarm("Original"), { reminderAt: null });
 
-			await handler({
-				calendarUrl: "/f/tasks/",
-				reminderAt: null,
-				uid: "todo-123",
-			});
-
-			const passed = mockClient.updateTodo.mock.calls[0]?.[1];
-			expect(passed.alarms).toEqual([]);
-			expect(passed.summary).toBe("Original");
+			expect(alarmsOf(vtodo)).toEqual([]);
+			expect(text(vtodo, "summary")).toBe("Original");
 		});
 
-		it("keeps an absolute alarm when another field changes", async () => {
-			const { handler, mockClient } = setupWith(withAlarm);
+		it.each([
+			["follows a new title it repeated", "Original", "Renamed"],
+			["keeps a text of its own", "Bring the keys", "Bring the keys"],
+		])("%s", async (_case, before, after) => {
+			const { vtodo } = await updated(alarm(before), { summary: "Renamed" });
 
-			await handler({
-				calendarUrl: "/f/tasks/",
-				summary: "Renamed",
-				uid: "todo-123",
+			expect(alarmsOf(vtodo)).toEqual([
+				{
+					action: "DISPLAY",
+					description: after,
+					trigger: "TRIGGER;VALUE=DATE-TIME:20261127T080000Z",
+				},
+			]);
+		});
+	});
+
+	describe("due and start", () => {
+		it("keeps a plain date plain and removes one on null", async () => {
+			const { ics, vtodo } = await updated(
+				["DTSTART;VALUE=DATE:20270104", "DUE;VALUE=DATE:20270105"],
+				{ due: "2027-01-07", start: null }
+			);
+
+			expect(ics).toContain("DUE;VALUE=DATE:20270107");
+			expect(vtodo.hasProperty("dtstart")).toBe(false);
+		});
+
+		it("changes the due date of a whole-day series with a skipped date", async () => {
+			const { ics } = await updated(
+				[
+					"DTSTART;VALUE=DATE:20261225",
+					"DUE;VALUE=DATE:20261226",
+					"RRULE:FREQ=WEEKLY",
+					"EXDATE;VALUE=DATE:20270101",
+				],
+				{ due: "2026-12-27" }
+			);
+
+			expect(ics).toContain("DUE;VALUE=DATE:20261227");
+			expect(ics).toContain("EXDATE;VALUE=DATE:20270101");
+		});
+
+		it("refuses to mix a plain date and a time", async () => {
+			expect(
+				await refusal(["DTSTART;VALUE=DATE:20270104"], {
+					due: "2027-01-07T09:00:00Z",
+				})
+			).toEqual({
+				error: expect.stringContaining("must both be plain dates"),
+				writes: 0,
 			});
-
-			const passed = mockClient.updateTodo.mock.calls[0]?.[1];
-			expect(passed.alarms).toHaveLength(1);
-			// Not the read-back string: ical.js only writes an ICAL.Time as
-			// TRIGGER;VALUE=DATE-TIME.
-			expect(typeof passed.alarms[0].trigger).not.toBe("string");
-			expect(String(passed.alarms[0].trigger)).toBe("2026-11-27T08:00:00Z");
-			expect(passed.alarms[0].description).toBe("Renamed");
 		});
 	});
 
 	it("updates a task stored under a filename other than its uid", async () => {
-		const stored = {
-			...existingTodo,
-			href: "/f/tasks/abc.ics",
-			uid: "abc@example",
-		};
-		const mockClient = {
-			getTodos: vi
-				.fn()
-				.mockResolvedValue([{ ...existingTodo, uid: "other" }, stored]),
-			getTodosByHref: vi.fn().mockResolvedValue([]),
-			updateTodo: vi.fn().mockResolvedValue({ uid: "abc@example" }),
-		};
-		const { server, getHandler } = makeServer();
-		registerUpdateTodo(
-			singleAccount(mockClient as unknown as CalDAVClient),
-			server
+		const tool = todoTool(
+			registerUpdateTodo,
+			[],
+			[storedTodo("other"), storedTodo("abc@example", [], "/f/tasks/abc.ics")]
 		);
-		const handler = getHandler();
-		if (!handler) {
-			throw new Error("handler not registered");
-		}
 
-		await handler({
-			calendarUrl: "/f/tasks/",
-			summary: "Renamed",
-			uid: "abc@example",
-		});
+		await tool.handler({ summary: "Renamed", uid: "abc@example" });
 
-		expect(mockClient.updateTodo).toHaveBeenCalledWith(
-			"/f/tasks/",
-			expect.objectContaining({
-				href: "/f/tasks/abc.ics",
-				summary: "Renamed",
-				uid: "abc@example",
-			})
-		);
+		const [write] = tool.written();
+		expect(write?.href).toBe("/f/tasks/abc.ics");
+		expect(text(write?.vtodo, "uid")).toBe("abc@example");
+		expect(text(write?.vtodo, "summary")).toBe("Renamed");
 	});
 });
 
 describe("update_todo on a recurring task", () => {
+	const weekly = ["DUE;VALUE=DATE:20270104", "RRULE:FREQ=WEEKLY"];
+
+	it("replaces the repeat rule", async () => {
+		const { vtodo } = await updated(weekly, {
+			recurrenceRule: { freq: "DAILY", interval: 3 },
+		});
+
+		expect(text(vtodo, "rrule")).toBe("FREQ=DAILY;INTERVAL=3");
+	});
+
+	it("ends the repetition on null, skipped dates included", async () => {
+		const { vtodo } = await updated([...weekly, "EXDATE;VALUE=DATE:20270111"], {
+			recurrenceRule: null,
+		});
+
+		expect(vtodo.hasProperty("rrule")).toBe(false);
+		expect(vtodo.hasProperty("exdate")).toBe(false);
+		expect(text(vtodo, "due")).toBe("2027-01-04");
+	});
+
+	it("points to complete_todo instead of completing the series", async () => {
+		expect(await refusal(weekly, { status: "COMPLETED" })).toEqual({
+			error: expect.stringContaining("Use complete_todo"),
+			writes: 0,
+		});
+	});
+
+	it("refuses to remove the only date a series repeats from", async () => {
+		expect(await refusal(weekly, { due: null })).toEqual({
+			error: expect.stringContaining("needs a due or start date"),
+			writes: 0,
+		});
+	});
+
 	it.each([
 		["the override first", resource(override, seriesMaster)],
 		["the master first", resource(seriesMaster, override)],
