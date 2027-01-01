@@ -5,10 +5,12 @@ import { noSendNote, refuseAttendees } from "../access.js";
 import type { Accounts } from "../accounts.js";
 import { hasAttendees } from "./calendar-address.js";
 import { calendarUrlSchema } from "./calendar-url-schema.js";
-import { eventRefByUid } from "./find-by-uid.js";
+import { eventRefByUid, eventsByUid } from "./find-by-uid.js";
+import { findOccurrence } from "./occurrence.js";
 
 interface DeleteEventInput {
 	calendarUrl: string;
+	occurrenceStart?: string | undefined;
 	uid: string;
 }
 
@@ -20,9 +22,15 @@ export const deleteEventDefinition = {
 		readOnlyHint: false,
 	},
 	description:
-		"Deletes an event from its calendar. Use it when the user wants an event removed or cancelled. For a recurring event (`recurring: true` in list_events) the uid names the whole series, so every occurrence is deleted, not only the one listed; no tool changes or removes a single occurrence, so when the user asks for one, tell them so and ask how to go on instead of acting on the series. To change an event use update_event, and for tasks use delete_todo. Returns a confirmation text.",
+		"Deletes an event from its calendar. Use it when the user wants an event removed or cancelled. For a recurring event (`recurring: true` in list_events) the uid names the whole series, so every occurrence is deleted, unless `occurrenceStart` names the one to remove. When it is unclear which the user means, ask. To change an event use update_event, and for tasks use delete_todo. Returns a confirmation text.",
 	inputSchema: {
 		calendarUrl: calendarUrlSchema,
+		occurrenceStart: z
+			.string()
+			.optional()
+			.describe(
+				"Only for a repeating event: delete this one occurrence, named by its `occurrenceStart` from list_events. Leave it out to delete the whole series."
+			),
 		uid: z
 			.string()
 			.describe(
@@ -71,6 +79,23 @@ export function registerDeleteEvent(
 					events.some(hasAttendees),
 					"the event has attendees"
 				);
+			}
+			if (args.occurrenceStart !== undefined) {
+				const series = await eventsByUid(client, calendarUrl, uid);
+				const at = findOccurrence(series, args.occurrenceStart);
+				await client.deleteOccurrence(
+					calendarUrl,
+					{ href, uid, ...(etag && { etag }) },
+					at
+				);
+				return {
+					content: [
+						{
+							text: `Deleted the occurrence at ${args.occurrenceStart}; the rest of the series is unchanged`,
+							type: "text" as const,
+						},
+					],
+				};
 			}
 			await client.deleteEvent(calendarUrl, { href, uid }, etag);
 

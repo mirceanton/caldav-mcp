@@ -70,6 +70,8 @@ export interface Occurrence {
 	event: Event;
 	/** True when the occurrence belongs to a recurring series. */
 	recurring: boolean;
+	/** The start the rule gives this occurrence, which names it. */
+	slot?: Date | undefined;
 	start: Date;
 }
 
@@ -119,6 +121,7 @@ const asListed = (event: Event): Occurrence => ({
 		event.recurrenceId !== undefined ||
 		event.recurrenceRule !== undefined ||
 		(event.rdates?.length ?? 0) > 0,
+	slot: event.recurrenceId,
 	start: event.start,
 });
 
@@ -362,7 +365,7 @@ function walkSeries(
 		}
 		const occurrence = occurrenceAt(series, master, replacements, next);
 		if (overlaps(occurrence.start, occurrence.end, windowStart, windowEnd)) {
-			found.push(occurrence);
+			found.push({ ...occurrence, slot: toInstant(slot, master.startTzid) });
 		}
 	}
 	return undefined;

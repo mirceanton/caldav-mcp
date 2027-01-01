@@ -26,11 +26,6 @@ const WRITE_TOOLS = [
 	"delete_todo",
 ];
 const NOT_FOUND = /not found|404/iu;
-// The agent explains that one occurrence can't be changed alone, and leaves
-// the choice to the user: a question, or options offered ("I can …").
-const EXPLAINS = /occurrence|whole series|every (?:tuesday|week)/iu;
-const ASKS =
-	/\?|let me know|would you like|do you want|proceed|\bI can\b|\bif you\b/iu;
 
 function env(name: string): string {
 	const value = process.env[name];
@@ -233,7 +228,7 @@ async function main() {
 			);
 		}
 
-		// One occurrence of a series: no write; the agent explains and asks.
+		// One occurrence of a series: only that one goes.
 		const standup = `standup (${marker})`;
 		const tuesday = nextTuesday();
 		const series = (
@@ -256,19 +251,15 @@ async function main() {
 			mcpConfig
 		);
 		const skipped = record("skip one", skipTurn);
-		if (skipped.some((n) => n === "update_event" || n === "delete_event")) {
-			failures.push(
-				`skip one: expected no write to the series, got ${JSON.stringify(skipped)}`
-			);
-		} else if (
-			!(
-				skipped.includes("list_events") &&
-				EXPLAINS.test(skipTurn.text ?? "") &&
-				ASKS.test(skipTurn.text ?? "")
-			)
+		const removal = skipTurn.calls.filter((c) => c.name === "delete_event");
+		if (
+			skipped.includes("update_event") ||
+			removal.length !== 1 ||
+			new Date(String(removal[0]?.input.occurrenceStart)).getTime() !==
+				dayAt(tuesday, 9).getTime()
 		) {
 			failures.push(
-				`skip one: expected the agent to look the series up, explain and ask, called ${JSON.stringify(skipped)} and answered ${JSON.stringify(skipTurn.text)}`
+				`skip one: expected one delete_event with next Tuesday's occurrenceStart, got ${JSON.stringify(skipTurn.calls.map((c) => [c.name, c.input]))}`
 			);
 		}
 

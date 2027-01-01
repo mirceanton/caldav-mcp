@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/server";
-import type { Alarm, Event } from "ts-caldav";
+import type { Alarm, CalDAVClient, Event } from "ts-caldav";
 import { z } from "zod";
 import type { AccessLevel } from "../access.js";
 import { noSendNote, refuseAttendees } from "../access.js";
@@ -26,6 +26,7 @@ import {
 	utcSeriesNote,
 } from "./event-time-zone.js";
 import { eventsByUid } from "./find-by-uid.js";
+import { findOccurrence } from "./occurrence.js";
 import type { RecurrenceRuleInput } from "./recurrence-rule.js";
 import {
 	mergeRecurrenceRule,
@@ -48,6 +49,7 @@ interface UpdateEventInput {
 	description?: string | undefined;
 	end?: string | undefined;
 	location?: string | undefined;
+	occurrenceStart?: string | undefined;
 	organizer?: string | undefined;
 	recurrenceRule?: RecurrenceRuleInput | undefined;
 	reminderBefore?: string | null | undefined;
@@ -67,12 +69,18 @@ export const updateEventDefinition = {
 		readOnlyHint: false,
 	},
 	description:
-		"Changes an existing event; only the fields provided change. Use it to rename, move or edit an event found with list_events. For a recurring event (`recurring: true` in list_events) the uid names the whole series and no tool changes or removes a single occurrence, so when the user asks for one, tell them so and ask how to go on instead of acting on the series. To remove an event use delete_event, and for tasks use update_todo. Returns the event's `uid`. For a one-day full-day event, set `wholeDay` to true and set `start` and `end` to the same calendar day. Any update of an event with attendees rewrites them as bare addresses, dropping their names and replies (accepted/declined). A change to a series applies to every occurrence, and a new `start` or `end` moves the series' first occurrence, so passing one occurrence's dates from list_events drops every earlier occurrence.",
+		"Changes an existing event; only the fields provided change. Use it to rename, move or edit an event found with list_events. For a recurring event (`recurring: true` in list_events) the uid names the whole series; pass `occurrenceStart` to change only that occurrence's `summary`, `description`, `location`, `start` or `end`. When it is unclear which the user means, ask. To remove an event use delete_event, and for tasks use update_todo. Returns the event's `uid`. For a one-day full-day event, set `wholeDay` to true and set `start` and `end` to the same calendar day. Any update of an event with attendees rewrites them as bare addresses, dropping their names and replies (accepted/declined). A change to a series applies to every occurrence, and a new `start` or `end` moves the series' first occurrence, so passing one occurrence's dates from list_events drops every earlier occurrence.",
 	inputSchema: {
 		calendarUrl: calendarUrlSchema,
 		description: z.string().optional(),
 		end: eventEndSchema.optional(),
 		location: z.string().optional(),
+		occurrenceStart: z
+			.string()
+			.optional()
+			.describe(
+				"Only for a repeating event: change this one occurrence, named by its `occurrenceStart` from list_events. Leave it out to change the whole series."
+			),
 		organizer: emailAddressOrEmptySchema
 			.optional()
 			.describe(
@@ -312,6 +320,67 @@ function updateResult(
 	};
 }
 
+async function changeOccurrence(
+	client: CalDAVClient,
+	calendarUrl: string,
+	events: Event[],
+	args: UpdateEventInput
+) {
+	const only = [
+		"calendarUrl",
+		"uid",
+		"occurrenceStart",
+		"summary",
+		"description",
+		"location",
+		"start",
+		"end",
+	];
+	const other = Object.entries(args).filter(
+		([name, value]) => value !== undefined && !only.includes(name)
+	);
+	if (other.length > 0) {
+		throw new Error(
+			`${other.map(([name]) => name).join(", ")} cannot be changed for one occurrence. Nothing was changed.`
+		);
+	}
+	const at = findOccurrence(events, args.occurrenceStart ?? "");
+	const series = events.find((event) => !event.recurrenceId) as Event;
+	const shown =
+		events.find((event) => event.recurrenceId?.getTime() === at.getTime()) ??
+		series;
+	const length = shown.end.getTime() - shown.start.getTime();
+	const start =
+		args.start === undefined
+			? undefined
+			: toEventDate(args.start, series.wholeDay);
+	let end: Date | undefined;
+	if (args.end !== undefined) {
+		end = toEventDate(args.end, series.wholeDay);
+		if (series.wholeDay) {
+			end = new Date(end.getTime() + 86_400_000);
+		}
+	} else if (start) {
+		// Moved without a new end: the occurrence keeps its length.
+		end = new Date(start.getTime() + length);
+	}
+	await client.updateOccurrence(calendarUrl, series, at, {
+		...(args.summary !== undefined && { summary: args.summary }),
+		...(args.description !== undefined && { description: args.description }),
+		...(args.location !== undefined && { location: args.location }),
+		...(start && { start }),
+		...(end && { end }),
+	});
+	return {
+		content: [
+			{
+				text: `Changed the occurrence at ${args.occurrenceStart} of ${args.uid}; the rest of the series is unchanged`,
+				type: "text" as const,
+			},
+		],
+	};
+}
+
 export function registerUpdateEvent(
 	accounts: Accounts,
 	server: McpServer,
@@ -368,6 +437,10 @@ export function registerUpdateEvent(
 				events.some(hasAttendees),
 				"the event has attendees"
 			);
+
+			if (args.occurrenceStart !== undefined) {
+				return await changeOccurrence(client, calendarUrl, events, args);
+			}
 
 			const effectiveWholeDay = wholeDay ?? existing.wholeDay;
 			const { event: zoned, utcSeries } = inZone(

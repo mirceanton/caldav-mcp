@@ -415,7 +415,9 @@ describe("registerListEvents with a recurring series", () => {
 			{
 				calendarUrl: "https://caldav.example.com/f/test-calendar/",
 				end: "2026-08-07",
+				occurrenceStart: "2026-08-07",
 				recurring: true,
+				repeatRule: "FREQ=WEEKLY",
 				start: "2026-08-07",
 				summary: "Cleaning day",
 				uid: "series-1",
@@ -424,7 +426,9 @@ describe("registerListEvents with a recurring series", () => {
 			{
 				calendarUrl: "https://caldav.example.com/f/test-calendar/",
 				end: "2026-08-14",
+				occurrenceStart: "2026-08-14",
 				recurring: true,
+				repeatRule: "FREQ=WEEKLY",
 				start: "2026-08-14",
 				summary: "Cleaning day",
 				uid: "series-1",
