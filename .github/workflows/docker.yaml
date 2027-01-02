@@ -30,19 +30,26 @@ jobs:
           load: true
           tags: caldav-mcp:smoke-test
           cache-from: type=gha
+      # The server exits at startup when it cannot reach its CalDAV account.
+      - name: Start a throwaway Radicale
+        run: |
+          printf 'test:test\n' > "$RUNNER_TEMP/users"
+          pipx run --spec radicale==3.9.4 radicale \
+            --storage-filesystem-folder "$RUNNER_TEMP/collections" \
+            --auth-type htpasswd \
+            --auth-htpasswd-filename "$RUNNER_TEMP/users" \
+            --auth-htpasswd-encryption plain \
+            --server-hosts 127.0.0.1:5232 > "$RUNNER_TEMP/radicale.log" 2>&1 &
+          timeout 60 sh -c 'until curl -fsS -u test:test http://127.0.0.1:5232/ >/dev/null 2>&1; do sleep 1; done'
       - name: Check that the image starts and wants its token
         run: |
-          docker run -d --name smoke --read-only --tmpfs /tmp --user 1000:1000 -p 3000:3000 \
+          docker run -d --name smoke --network host --read-only --tmpfs /tmp --user 1000:1000 \
             -e MCP_AUTH_TOKEN=smoke-test-token-smoke-test-token \
-            -e CALDAV_BASE_URL=https://caldav.example.com \
-            -e CALDAV_USERNAME=user -e CALDAV_PASSWORD=pass \
+            -e MCP_ACCESS=no-send \
+            -e CALDAV_BASE_URL=http://127.0.0.1:5232 \
+            -e CALDAV_USERNAME=test -e CALDAV_PASSWORD=test \
             caldav-mcp:smoke-test
-          for _ in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:3000/health && break
-            sleep 1
-          done
-          docker logs smoke
-          curl -fsS http://127.0.0.1:3000/health
+          timeout 30 sh -c 'until curl -fsS http://127.0.0.1:3000/health 2>/dev/null; do sleep 1; done' || { docker logs smoke; exit 1; }
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/mcp)" = 401
       - name: Login to Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
